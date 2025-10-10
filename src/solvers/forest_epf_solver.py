@@ -26,35 +26,51 @@ class EPFPoint:
 
 class EPF:
     def __init__(self, points: List[EPFPoint] = None):
-        self.points = sorted(points or [])
+        self.points = sorted(points or [], key=lambda p: p.follower_payoff)
         self.left_truncate_threshold = float('-inf')
+        self.interpolation_source_point: Optional[EPFPoint] = None
 
     def truncate(self, threshold: float) -> 'EPF':
+        """
+        Truncates the EPF. If interpolation occurs, it stores the
+        unenforceable point that was used to create the new boundary point.
+        """
         if not self.points or threshold == float('-inf'):
             return EPF(self.points.copy())
 
         left_points = [p for p in self.points if p.follower_payoff < threshold]
         right_points = [p for p in self.points if p.follower_payoff >= threshold]
 
-        # *** BUG FIX 1: If no points are incentive-compatible, this path is never chosen. Return an empty EPF. ***
         if not right_points:
-            return EPF()
+            return EPF()  # No enforceable outcomes, return an empty EPF.
 
-        # If no points are to the left, no interpolation is needed.
-        if not left_points:
-            return EPF(right_points.copy())
+        truncated_points = right_points
+        interpolation_source = None
 
-        # If we reach here, we have points on both sides and need to interpolate a new point at the threshold.
-        truncated_points = right_points.copy()
-        rightmost_left = max(left_points, key=lambda p: p.follower_payoff)
-        leftmost_right = min(right_points, key=lambda p: p.follower_payoff)
+        if left_points:
+            # This is the point that will be truncated but is needed for interpolation
+            rightmost_left = max(left_points, key=lambda p: p.follower_payoff)
+            leftmost_right = min(right_points, key=lambda p: p.follower_payoff)
 
-        if rightmost_left.follower_payoff != leftmost_right.follower_payoff:
-            t = (threshold - rightmost_left.follower_payoff) / (leftmost_right.follower_payoff - rightmost_left.follower_payoff)
-            interpolated_leader_payoff = rightmost_left.leader_payoff + t * (leftmost_right.leader_payoff - rightmost_left.leader_payoff)
-            truncated_points.append(EPFPoint(threshold, interpolated_leader_payoff))
+            if rightmost_left.follower_payoff != leftmost_right.follower_payoff:
+                t = (threshold - rightmost_left.follower_payoff) / (
+                            leftmost_right.follower_payoff - rightmost_left.follower_payoff)
+                # Ensure t is within [0, 1] to handle floating point inaccuracies
+                if 0 <= t <= 1:
+                    interpolated_leader_payoff = rightmost_left.leader_payoff + t * (
+                                leftmost_right.leader_payoff - rightmost_left.leader_payoff)
 
-        return EPF(truncated_points)
+                    # This is the new boundary point of the enforceable set
+                    interpolated_point = EPFPoint(threshold, interpolated_leader_payoff)
+                    truncated_points.insert(0, interpolated_point)
+
+                    # --- STORE THE SOURCE POINT ---
+                    # The new EPF "remembers" the point that was used to create its boundary
+                    interpolation_source = rightmost_left
+
+        new_epf = EPF(truncated_points)
+        new_epf.interpolation_source_point = interpolation_source
+        return new_epf
 
     def get_maximum_point(self) -> Tuple[float, float]:
         if not self.points:
@@ -98,34 +114,21 @@ class EPF:
 
     def simplify(self, tolerance: float = 1e-9) -> 'EPF':
         """
-        Removes redundant co-linear points from the EPF, keeping only the vertices
-        of the concave envelope.
+        Removes redundant co-linear points from the EPF, keeping only the vertices.
         """
         if len(self.points) <= 2:
             return EPF(self.points.copy())
 
-        # The first point is always a vertex.
         simplified_points = [self.points[0]]
-
-        # Iterate through the intermediate points to find the "knots".
         for i in range(1, len(self.points) - 1):
-            p1 = self.points[i - 1]
-            p2 = self.points[i]
-            p3 = self.points[i + 1]
-
-            # Use cross-product to check for co-linearity, avoiding division.
-            # (y2 - y1) * (x3 - x2) - (y3 - y2) * (x2 - x1)
+            p1, p2, p3 = self.points[i - 1], self.points[i], self.points[i + 1]
             cross_product = (p2.leader_payoff - p1.leader_payoff) * (p3.follower_payoff - p2.follower_payoff) - \
                             (p3.leader_payoff - p2.leader_payoff) * (p2.follower_payoff - p1.follower_payoff)
-
-            # If the cross-product is not close to zero, the point is a vertex.
             if abs(cross_product) > tolerance:
                 simplified_points.append(p2)
-
-        # The last point is always a vertex.
         simplified_points.append(self.points[-1])
-
         return EPF(simplified_points)
+
 
 @dataclass
 class GameNode:
