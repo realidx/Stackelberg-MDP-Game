@@ -21,8 +21,19 @@ from src.forest_game import ForestCollectionMDP, GameState, Action
 class EPFPoint:
     follower_payoff: float
     leader_payoff: float
-    def __repr__(self): return f"({self.follower_payoff:.2f}, {self.leader_payoff:.2f})"
-    def __lt__(self, other): return self.follower_payoff < other.follower_payoff
+    source_epf: Optional['EPF'] = None
+    def __repr__(self):
+        return f"({self.follower_payoff:.2f}, {self.leader_payoff:.2f})"
+    # Use a tuple for hashing/equality to ignore the source_epf reference
+    def __eq__(self, other):
+        return (isinstance(other, EPFPoint) and
+                self.follower_payoff == other.follower_payoff and
+                self.leader_payoff == other.leader_payoff)
+    def __hash__(self):
+        return hash((self.follower_payoff, self.leader_payoff))
+    def __lt__(self, other):
+        return self.follower_payoff < other.follower_payoff
+
 
 class EPF:
     def __init__(self, points: List[EPFPoint] = None):
@@ -53,9 +64,9 @@ class EPF:
             leftmost_right = min(right_points, key=lambda p: p.follower_payoff)
 
             if rightmost_left.follower_payoff != leftmost_right.follower_payoff:
+                # Ensure t is within [0, 1] to handle floating point inaccuracies
                 t = (threshold - rightmost_left.follower_payoff) / (
                             leftmost_right.follower_payoff - rightmost_left.follower_payoff)
-                # Ensure t is within [0, 1] to handle floating point inaccuracies
                 if 0 <= t <= 1:
                     interpolated_leader_payoff = rightmost_left.leader_payoff + t * (
                                 leftmost_right.leader_payoff - rightmost_left.leader_payoff)
@@ -64,8 +75,7 @@ class EPF:
                     interpolated_point = EPFPoint(threshold, interpolated_leader_payoff)
                     truncated_points.insert(0, interpolated_point)
 
-                    # --- STORE THE SOURCE POINT ---
-                    # The new EPF "remembers" the point that was used to create its boundary
+                    # --- YOUR KEY INSIGHT: STORE THE SOURCE POINT ---
                     interpolation_source = rightmost_left
 
         new_epf = EPF(truncated_points)
@@ -81,18 +91,28 @@ class EPF:
         return (max_point.follower_payoff, max_point.leader_payoff)
 
     def upper_concave_envelope(self) -> 'EPF':
+        """Compute upper concave envelope and correctly propagate interpolation sources."""
         if len(self.points) <= 1:
-            return EPF(self.points.copy())
+            new_epf = EPF(self.points.copy())
+            # If the envelope is just one point, check if it came from an interpolated source
+            if len(self.points) == 1 and self.points[0].source_epf:
+                new_epf.interpolation_source_point = self.points[0].source_epf.interpolation_source_point
+            return new_epf
 
-        points_dict = {p.follower_payoff: p for p in self.points}
+        # Build a dictionary to handle duplicate follower payoffs, keeping the best leader payoff
+        points_dict = {}
         for p in self.points:
-            if p.leader_payoff > points_dict[p.follower_payoff].leader_payoff:
+            if p.follower_payoff not in points_dict or p.leader_payoff > points_dict[p.follower_payoff].leader_payoff:
                 points_dict[p.follower_payoff] = p
 
         unique_points = sorted(points_dict.values())
 
         if len(unique_points) <= 1:
-            return EPF(unique_points)
+            # Re-check after unique filtering
+            new_epf = EPF(unique_points)
+            if len(unique_points) == 1 and unique_points[0].source_epf:
+                new_epf.interpolation_source_point = unique_points[0].source_epf.interpolation_source_point
+            return new_epf
 
         envelope_points = [unique_points[0]]
         for i in range(1, len(unique_points)):
@@ -104,7 +124,15 @@ class EPF:
                     break
             envelope_points.append(current_point)
 
-        return EPF(envelope_points)
+        new_epf = EPF(envelope_points)
+        # Check if the optimal point of the new envelope came from a truncated EPF
+        if new_epf.points:
+            _, max_leader_payoff = new_epf.get_maximum_point()
+            for p in new_epf.points:
+                if p.leader_payoff == max_leader_payoff and p.source_epf:
+                    new_epf.interpolation_source_point = p.source_epf.interpolation_source_point
+                    break
+        return new_epf
 
     def _violates_concavity(self, p1: EPFPoint, p2: EPFPoint, p3: EPFPoint) -> bool:
         if p3.follower_payoff == p1.follower_payoff: return False

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from src.forest_game import Action, ForestCollectionMDP
 from src.solvers.forest_epf_solver import EPF, EPFPoint
 
-# (InfiniteGameState and InfiniteForestMDP classes remain the same as before)
+
 @dataclass(frozen=True)
 class InfiniteGameState:
     leader_pos: Tuple[int, int]
@@ -87,7 +87,7 @@ class InfiniteForestEPFSolver:
 
         root_epf = self.state_epfs[self.mdp.get_initial_state()]
         optimal_follower_payoff, optimal_leader_payoff = root_epf.get_maximum_point()
-        return {'root_epf': root_epf, 'optimal_leader_payoff': optimal_leader_payoff, 'optimal_follower_payoff': optimal_leader_payoff,
+        return {'root_epf': root_epf, 'optimal_leader_payoff': optimal_leader_payoff, 'optimal_follower_payoff': optimal_follower_payoff,
                 'converged': converged, 'iterations': self.iterations}
 
     def _get_all_states(self) -> List[InfiniteGameState]:
@@ -135,10 +135,16 @@ class InfiniteForestEPFSolver:
             next_state = self.mdp.transition(state, action)
             wood, fruit = self.mdp.get_rewards(next_state.leader_pos)
             future_epf = self.state_epfs[next_state]
+
             for point in future_epf.points:
-                possible_outcomes.append(EPFPoint(
+                # --- CHANGE: Attach the source EPF to the new point ---
+                new_point = EPFPoint(
                     follower_payoff=fruit + self.gamma * point.follower_payoff,
-                    leader_payoff=wood + self.gamma * point.leader_payoff))
+                    leader_payoff=wood + self.gamma * point.leader_payoff,
+                    source_epf=future_epf  # Pass the reference up
+                )
+                possible_outcomes.append(new_point)
+
         if possible_outcomes:
             new_epf = EPF(possible_outcomes).upper_concave_envelope()
             self.state_epfs[state] = new_epf.simplify()
@@ -177,67 +183,125 @@ class InfiniteForestEPFSolver:
         _, max_leader2 = epf2.get_maximum_point()
         return abs(max_leader1 - max_leader2)
 
-    def extract_policy(self, state: InfiniteGameState) -> Dict[Action, float]:
+    def extract_policy(self, state: InfiniteGameState) -> dict[Action, float] | dict[Action | None, float]:
         """
-        Extracts the optimal policy by leveraging the EPF's stored
-        interpolation_source_point to reconstruct mixed strategies.
+        Extract a (possibly mixed) policy using one-step lookahead.
+        Rebuilds the follower-truncation at the current leader state to
+        recover the boundary interpolation points, enabling stable mixing.
         """
+        def points_close(a: EPFPoint, b: EPFPoint, tol: float = 1e-4) -> bool:
+            return (abs(a.follower_payoff - b.follower_payoff) <= tol and
+                    abs(a.leader_payoff - b.leader_payoff) <= tol)
+
+        def segment_projection_alpha_and_distance(p1: EPFPoint, p2: EPFPoint, t: EPFPoint):
+            x1, y1 = p1.follower_payoff, p1.leader_payoff
+            x2, y2 = p2.follower_payoff, p2.leader_payoff
+            xt, yt = t.follower_payoff, t.leader_payoff
+            vx, vy = x2 - x1, y2 - y1
+            wx, wy = xt - x1, yt - y1
+            vv = vx * vx + vy * vy
+            if vv < 1e-12:
+                dx, dy = xt - x1, yt - y1
+                return 0.0, dx * dx + dy * dy
+            alpha = (wx * vx + wy * vy) / vv
+            alpha_c = max(0.0, min(1.0, alpha))
+            projx, projy = x1 + alpha_c * vx, y1 + alpha_c * vy
+            dx, dy = xt - projx, yt - projy
+            return alpha_c, dx * dx + dy * dy
+
         if state.is_leader_turn():
-            state_epf = self.state_epfs[state]
-            if not state_epf.points: return {Action.STAY: 1.0}
+            state_epf = self.state_epfs.get(state)
+            if not state_epf or not state_epf.points:
+                return {Action.STAY: 1.0}
 
-            target_f, target_l = state_epf.get_maximum_point()
-            target_point = EPFPoint(target_f, target_l)
+            tf, tl = state_epf.get_maximum_point()
+            target = EPFPoint(tf, tl)
 
-            # Generate all possible one-step outcome points and map them to actions
-            child_action_map = {}
+            # Build shifted EPF points per action
+            action_points_raw: Dict[Action, List[EPFPoint]] = {}
             for action in self.mdp.get_valid_actions(state.leader_pos):
                 next_state = self.mdp.transition(state, action)
                 wood, fruit = self.mdp.get_rewards(next_state.leader_pos)
-                future_epf = self.state_epfs[next_state]
+                future_epf = self.state_epfs.get(next_state)
+                if not future_epf or not future_epf.points:
+                    continue
+                pts = [EPFPoint(fruit + self.gamma * p.follower_payoff,
+                                wood + self.gamma * p.leader_payoff)
+                       for p in future_epf.points]
+                pts.sort(key=lambda p: p.follower_payoff)
+                action_points_raw[action] = pts
 
-                for point in future_epf.points:
-                    outcome_point = EPFPoint(
-                        follower_payoff=fruit + self.gamma * point.follower_payoff,
-                        leader_payoff=wood + self.gamma * point.leader_payoff
-                    )
-                    # Use a hashable key for the dictionary
-                    child_action_map[(outcome_point.follower_payoff, outcome_point.leader_payoff)] = action
+            if not action_points_raw:
+                return {Action.STAY: 1.0}
 
-            # Case 1: The optimal strategy is pure.
-            if (target_f, target_l) in child_action_map:
-                return {child_action_map[(target_f, target_l)]: 1.0}
+            # Follower best payoff per action
+            mu2_best = {a: max((p.follower_payoff for p in pts), default=float('-inf'))
+                        for a, pts in action_points_raw.items()}
 
-            # Case 2: The optimal strategy is mixed, created by truncation.
-            if state_epf.interpolation_source_point:
-                p1 = state_epf.interpolation_source_point
-                p2 = state_epf.points[0]  # The other point is the new boundary
+            # Rebuild truncated sets with boundary interpolation
+            action_points_trunc: Dict[Action, List[EPFPoint]] = {}
+            for a, pts in action_points_raw.items():
+                others = [x for x in action_points_raw if x != a]
+                threat = max((mu2_best[x] for x in others), default=float('-inf'))
+                kept = [p for p in pts if p.follower_payoff >= threat - 1e-12]
+                lefts = [p for p in pts if p.follower_payoff < threat - 1e-12]
+                rights = [p for p in pts if p.follower_payoff >= threat - 1e-12]
+                if lefts and rights:
+                    rl = max(lefts, key=lambda p: p.follower_payoff)
+                    lr = min(rights, key=lambda p: p.follower_payoff)
+                    if abs(lr.follower_payoff - rl.follower_payoff) > 1e-12:
+                        t = (threat - rl.follower_payoff) / (lr.follower_payoff - rl.follower_payoff)
+                        inter_u1 = rl.leader_payoff + t * (lr.leader_payoff - rl.leader_payoff)
+                        kept.insert(0, EPFPoint(threat, inter_u1))
+                action_points_trunc[a] = kept
 
-                action1 = child_action_map.get((p1.follower_payoff, p1.leader_payoff))
-                action2 = child_action_map.get((p2.follower_payoff, p2.leader_payoff))
+            # Pure match
+            for a, pts in action_points_trunc.items():
+                if any(points_close(p, target, tol=1e-4) for p in pts):
+                    return {a: 1.0}
 
-                if action1 is not None and action2 is not None and action1 != action2:
-                    denom = p1.follower_payoff - p2.follower_payoff
-                    if abs(denom) > 1e-9:
-                        alpha = (target_f - p2.follower_payoff) / denom
-                        alpha = max(0.0, min(1.0, alpha))
-                        return {action1: 1.0 - alpha, action2: alpha}  # Corrected alpha logic
+            # Segment match across actions
+            best = None  # (dist2, a1, a2, alpha)
+            actions = list(action_points_trunc.keys())
+            for i in range(len(actions)):
+                for j in range(i + 1, len(actions)):
+                    a1, a2 = actions[i], actions[j]
+                    for p1 in action_points_trunc[a1]:
+                        for p2 in action_points_trunc[a2]:
+                            alpha, dist2 = segment_projection_alpha_and_distance(p1, p2, target)
+                            if best is None or dist2 < best[0]:
+                                best = (dist2, a1, a2, alpha)
 
-            # Fallback (should be hit less often now)
-            return {Action.STAY: 1.0}
+            if best is not None:
+                dist2, a1, a2, alpha = best
+                if dist2 <= 1e-3:
+                    w1, w2 = 1.0 - alpha, alpha
+                    s = max(1e-12, w1 + w2)
+                    w1n, w2n = max(0.0, min(1.0, w1 / s)), max(0.0, min(1.0, w2 / s))
+                    tot = max(1e-12, w1n + w2n)
+                    return {a1: w1n / tot, a2: w2n / tot}
 
-        else:  # Follower's turn logic remains a simple best-response
-            best_action, max_follower_payoff = None, float('-inf')
-            for action in self.mdp.get_valid_actions(state.follower_pos):
-                next_state = self.mdp.transition(state, action)
-                wood, fruit = self.mdp.get_rewards(next_state.follower_pos)
-                if not self.state_epfs[next_state].points: continue
+            # Fallback: closest pure
+            print("fallback")
+            best_action, best_dist = None, float('ixnf')
+            for a, pts in action_points_trunc.items():
+                for p in pts:
+                    d = (p.follower_payoff - target.follower_payoff) ** 2 + \
+                        (p.leader_payoff - target.leader_payoff) ** 2
+                    if d < best_dist:
+                        best_dist, best_action = d, a
+            return {best_action or Action.STAY: 1.0}
 
-                best_future = max(self.state_epfs[next_state].points, key=lambda p: p.follower_payoff)
-                current_payoff = fruit + self.gamma * best_future.follower_payoff
-
-                if current_payoff > max_follower_payoff:
-                    max_follower_payoff = current_payoff
-                    best_action = action
-
-            return {best_action: 1.0} if best_action else {Action.STAY: 1.0}
+        # Follower: best respond by maximizing follower payoff
+        best_action, best_val = None, float('-inf')
+        for action in self.mdp.get_valid_actions(state.follower_pos):
+            next_state = self.mdp.transition(state, action)
+            _, fruit = self.mdp.get_rewards(next_state.follower_pos)
+            future_epf = self.state_epfs.get(next_state)
+            if not future_epf or not future_epf.points:
+                continue
+            best_future = max(future_epf.points, key=lambda p: p.follower_payoff)
+            val = fruit + self.gamma * best_future.follower_payoff
+            if val > best_val:
+                best_val, best_action = val, action
+        return {best_action: 1.0} if best_action else {Action.STAY: 1.0}
