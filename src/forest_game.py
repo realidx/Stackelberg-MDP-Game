@@ -275,33 +275,27 @@ class ForestCollectionMDP:
         wood_map = self.forest_map[:, :, 0].T
         im1 = axes[0].imshow(wood_map, cmap='YlOrBr', origin='lower')
         axes[0].set_title(f'Wood Distribution (Leader Resource) {title_suffix}')
-        axes[0].set_xlabel('X coordinate')
-        axes[0].set_ylabel('Y coordinate')
 
         # Add text annotations for wood values
         for i in range(self.width):
             for j in range(self.height):
                 axes[0].text(i, j, f'{wood_map[j, i]:.0f}',
-                             ha='center', va='center', fontsize=8,
+                             ha='center', va='center', fontsize=18,
                              color='white' if wood_map[j, i] > 10 else 'black')
 
-        plt.colorbar(im1, ax=axes[0])
 
         # Fruit distribution
         fruit_map = self.forest_map[:, :, 1].T
         im2 = axes[1].imshow(fruit_map, cmap='Reds', origin='lower')
         axes[1].set_title(f'Fruit Distribution (Follower Resource) {title_suffix}')
-        axes[1].set_xlabel('X coordinate')
-        axes[1].set_ylabel('Y coordinate')
 
         # Add text annotations for fruit values
         for i in range(self.width):
             for j in range(self.height):
                 axes[1].text(i, j, f'{fruit_map[j, i]:.0f}',
-                             ha='center', va='center', fontsize=8,
+                             ha='center', va='center', fontsize=18,
                              color='white' if fruit_map[j, i] > 10 else 'black')
 
-        plt.colorbar(im2, ax=axes[1])
 
         # Show player positions if provided
         if show_players:
@@ -322,11 +316,12 @@ class ForestCollectionMDP:
             else:
                 # Starting positions
                 axes[0].plot(self.leader_start[0], self.leader_start[1], 'bo',
-                             markersize=10, label='Leader Start')
+                             markersize=20, label='Leader Start')
                 axes[1].plot(self.follower_start[0], self.follower_start[1], 'go',
-                             markersize=10, label='Follower Start')
+                             markersize=20, label='Follower Start')
 
         axes[0].legend()
         axes[1].legend()
         plt.tight_layout()
+        plt.savefig('forest_map.png')
         plt.show()
