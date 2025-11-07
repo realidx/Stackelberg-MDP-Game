@@ -207,51 +207,38 @@ class TwoMoveEPFLevels:
             L2, r1_leader_L2, r2_follower_L2 = self._leader_step(L, aL)
             s_after_leader = (L2, F)
             aFs = self._follower_actions(s_after_leader)
-            if not aFs:
-                # No follower move; immediate rewards from leader move + continuation at same state
-                s_prime = (L2, F)
+
+            min_mus: List[Fraction] = []
+            transformed_children: List[EPF] = []
+
+            for aF in aFs:
+                F2, r2_follower_F2, r1_leader_F2 = self._follower_step(F, aF)
+                s_prime = (L2, F2)
                 cont = EPF.singleton(0.0, 0.0) if (alpha == 0 or U_prev is None) else U_prev[s_prime]
-                child_curve = EPF.transform_with(alpha, r1_leader_L2, r2_follower_L2, cont)
-                follower_epf = child_curve.upper_concave_envelope()
-            else:
-                # Step 1: IC threshold from minima of transformed μ for each follower action
-                child_infos: List[Tuple[Fraction, Fraction, EPF]] = []
-                min_mus: List[Fraction] = []
-                for aF in aFs:
-                    F2, r2_follower_F2, r1_leader_F2 = self._follower_step(F, aF)
-                    s_prime = (L2, F2)
-                    cont = EPF.singleton(0.0, 0.0) if (alpha == 0 or U_prev is None) else U_prev[s_prime]
-                    # Immediate totals for this two-move stage (no intra-stage discount)
-                    r1_total = r1_leader_L2 + r1_leader_F2
-                    r2_total = r2_follower_L2 + r2_follower_F2
-                    if cont.points and alpha != 0:
-                        mu_min = r2_total + alpha * cont.domain_min()
-                    else:
-                        mu_min = r2_total
-                    min_mus.append(mu_min)
-                    child_infos.append((r1_total, r2_total, cont, aF, aL, s_prime))
+                # Immediate totals for this two-move stage (no intra-stage discount)
+                r1_total = r1_leader_L2 + r1_leader_F2
+                r2_total = r2_follower_L2 + r2_follower_F2
 
-                tau = max(min_mus) if min_mus else None
+                curve = EPF.transform_with(alpha, r1_total, r2_total, cont,
+                                           origin=Origin(aF=aF, aL=aL, s_prime=s_prime,
+                                                         r1_total=r1_total, r2_total=r2_total)
+                                           )
+                min_mus.append(curve.domain_min())
+                transformed_children.append(curve)
 
-                # Step 2: Affine-map each child EPF fully (using r_total and α), then post-affine UCE per child
-                transformed_children: List[EPF] = []
-                for (r1_total, r2_total, cont, aF_tag, aL_tag, s_prime_tag) in child_infos:
-                    curve = EPF.transform_with(alpha, r1_total, r2_total, cont,
-                                                origin=Origin(aF=aF_tag, aL=aL_tag, s_prime=s_prime_tag,
-                                                              r1_total=r1_total, r2_total=r2_total)
-                                               ).upper_concave_envelope()
-                    transformed_children.append(curve)
+            tau = max(min_mus) if min_mus else None
 
-                # Step 3: Truncate each transformed child EPF at tau
-                if tau is not None:
-                    transformed_children = [c.left_truncate(tau) for c in transformed_children]
+            # Step 3: Truncate each transformed child EPF at tau
+            if tau is not None:
+                transformed_children = [c.left_truncate(tau) for c in transformed_children]
 
-                # Step 4: Follower node — UCE across follower actions
-                merged = []
-                for c in transformed_children:
-                    merged.extend(c.points)
-                follower_epf = EPF(merged).upper_concave_envelope()
+            # Step 4: Follower node — UCE across follower actions
+            merged = []
+            for c in transformed_children:
+                merged.extend(c.points)
+            follower_epf = EPF(merged).upper_concave_envelope()
 
+            # Collect this follower-level EPF as the child for leader action aL
             leader_children.append(follower_epf)
 
         # leader envelope across a_L
@@ -337,13 +324,13 @@ class TwoMoveEPFLevels:
                        start_state: Optional[StateKey] = None,
                        objective: str = "leader_max") -> Tuple[
                            Dict[StateKey, Dict[Action, float]],
-                           Dict[Tuple[StateKey, Action], Action]
+                           Dict[Tuple[StateKey, Action], Dict[Action, float]]
                        ]:
-        """Extract a stationary SEFCE policy by locally reconstructing decisions from EPFs.
+        """Extract a stationary SEFCE for leader-first with correct mixing at both layers.
 
         Returns (leader_policy, follower_policy) where:
           - leader_policy[s] = {a_L: prob}
-          - follower_policy[(s_after_leader, a_L)] = a_F (deterministic best response)
+          - follower_policy[(s_after_leader, a_L)] = {a_F: prob}
         """
         assert self.levels, "Run solve() first."
         Ustar = self.levels[-1]
@@ -351,7 +338,7 @@ class TwoMoveEPFLevels:
             start_state = (tuple(self.mdp.leader_start), tuple(self.mdp.follower_start))
 
         leader_policy: Dict[StateKey, Dict[Action, float]] = {}
-        follower_policy: Dict[Tuple[StateKey, Action], Action] = {}
+        follower_policy: Dict[StateKey, Dict[Action, float]] = {}
         target_mu: Dict[StateKey, Fraction] = {}
 
         def select_target_mu(epf: EPF) -> Fraction:
@@ -369,12 +356,12 @@ class TwoMoveEPFLevels:
                 mu_goal = select_target_mu(epf)
             target_mu[s] = mu_goal
 
-            # Build follower EPFs per leader action (replicating backup)
+            # Build follower-node EPFs per leader action (replicating backup)
             (L, F) = s
             aLs = self.mdp.get_valid_actions(L)
             alpha: Fraction = self.gamma
             leader_children: List[Tuple[Action, EPF, List[Tuple[Action, EPF, EPF, Tuple[Fraction, Fraction], StateKey]]]] = []
-            # store (aF, transformed_curve, truncated_curve, (r1_total, r2_total), s_prime)
+            # store per aL: (aF, curve_pre, curve_trunc, (r1_total, r2_total), s_prime)
 
             for aL in aLs:
                 L2, r1_L2, r2_L2 = self._leader_step(L, aL)
@@ -403,7 +390,7 @@ class TwoMoveEPFLevels:
                 follower_env = EPF(merged).upper_concave_envelope()
                 leader_children.append((aL, follower_env, truncated_records))
 
-            # Leader envelope
+            # Leader envelope across follower-node EPFs
             merged = []
             for (_aL, fe, _recs) in leader_children:
                 merged.extend(fe.points)
@@ -423,7 +410,10 @@ class TwoMoveEPFLevels:
             v0, v1 = pts[lo], pts[hi]
             mu0, mu1 = v0.follower_payoff, v1.follower_payoff
 
-            # Identify which leader actions support v0 and v1 via evaluation (robust under truncation)
+            # Identify leader actions supporting v0 and v1 via origins (preferred)
+            aL0 = v0.origin.aL if v0.origin and v0.origin.aL is not None else None
+            aL1 = v1.origin.aL if v1.origin and v1.origin.aL is not None else None
+            # Fallback via evaluation if origin missing
             def argmax_leader_at(mu_x: Fraction) -> Tuple[Action, EPF, List[Tuple[Action, EPF, EPF, Tuple[Fraction, Fraction], StateKey]]]:
                 best = None
                 best_val = None
@@ -433,65 +423,77 @@ class TwoMoveEPFLevels:
                         best_val = y
                         best = (aL, fe, recs)
                 return best
+            if aL0 is None or aL1 is None:
+                aL0, fe0, recs0 = argmax_leader_at(mu0)
+                aL1, fe1, recs1 = argmax_leader_at(mu1)
+            else:
+                # find associated follower-node envs
+                fe0 = next(fe for (aL, fe, _recs) in leader_children if aL == aL0)
+                fe1 = next(fe for (aL, fe, _recs) in leader_children if aL == aL1)
+                recs0 = next(recs for (aL, _fe, recs) in leader_children if aL == aL0)
+                recs1 = next(recs for (aL, _fe, recs) in leader_children if aL == aL1)
 
-            aL0, fe0, recs0 = argmax_leader_at(mu0)
-            aL1, fe1, recs1 = argmax_leader_at(mu1)
-
-            # For each chosen leader action, pick follower deterministic best response supporting the point
-            def argmax_follower_for_leader(mu_x: Fraction, recs: List[Tuple[Action, EPF, EPF, Tuple[Fraction, Fraction], StateKey]]):
-                best = None
-                best_val = None
-                for (aF, curve, trunc, immed, s_prime) in recs:
-                    y = trunc.evaluate(mu_x)
-                    if best_val is None or y > best_val:
-                        best_val = y
-                        best = (aF, immed, s_prime)
-                return best
-
-            aF0, immed0, s0_prime = argmax_follower_for_leader(mu0, recs0)
-            aF1, immed1, s1_prime = argmax_follower_for_leader(mu1, recs1)
-
-            # Compute leader mixing
+            # Leader mixing at the leader layer
             leader_mix: Dict[Action, float] = {}
-            if mu1 == mu0:
-                # Degenerate; choose v0’s action deterministically
+            if mu1 == mu0 or aL0 == aL1:
                 leader_mix[aL0] = 1.0
             else:
                 theta = float((mu_goal - mu0) / (mu1 - mu0))
                 theta = max(0.0, min(1.0, theta))
-                # Mix across the two leader actions (if they are distinct)
-                if aL0 == aL1:
-                    leader_mix[aL0] = 1.0
-                else:
-                    leader_mix[aL0] = 1.0 - theta
-                    leader_mix[aL1] = theta
-
+                leader_mix[aL0] = 1.0 - theta
+                leader_mix[aL1] = theta
             leader_policy[s] = leader_mix
 
-            # Follower best response is deterministic per observed leader action
-            # For each leader action used with prob>0, set follower’s response to the aF that supported the corresponding vertex
-            if leader_mix.get(aL0, 0.0) > 0:
-                s_after_leader0: StateKey = (self.mdp.apply_action(L, aL0), F)
-                follower_policy[(s_after_leader0, aL0)] = aF0
-            if leader_mix.get(aL1, 0.0) > 0:
-                s_after_leader1: StateKey = (self.mdp.apply_action(L, aL1), F)
-                follower_policy[(s_after_leader1, aL1)] = aF1
+            # Follower mixing at follower node(s)
+            def follower_mix_for_branch(aL_branch: Action, mu_branch: Fraction,
+                                        fe_branch: EPF) -> Tuple[Dict[Action, float], List[Tuple[Action, Fraction, StateKey, Tuple[Fraction, Fraction]]]]:
+                # returns mix over aF and list of used edges (aF, mu_parent_at_edge, s_prime, (r1_tot, r2_tot))
+                ptsL = fe_branch.points
+                if not ptsL:
+                    return ({}, [])
+                # locate segment bracketing mu_branch
+                loL = 0
+                while loL + 1 < len(ptsL) and ptsL[loL + 1].follower_payoff <= mu_branch:
+                    loL += 1
+                hiL = min(loL + 1, len(ptsL) - 1)
+                vL, vR = ptsL[loL], ptsL[hiL]
+                muL, muR = vL.follower_payoff, vR.follower_payoff
+                aF_L = vL.origin.aF if vL.origin and vL.origin.aF is not None else Action.STAY
+                aF_R = vR.origin.aF if vR.origin and vR.origin.aF is not None else aF_L
+                # mixing weight along the segment
+                if muR == muL or aF_L == aF_R:
+                    mix = {aF_L: 1.0}
+                    used = [(aF_L, muL, vL.origin.s_prime if vL.origin else None,
+                             (vL.origin.r1_total, vL.origin.r2_total) if vL.origin else (Fraction(0,1), Fraction(0,1)))]
+                    return mix, used
+                alphaF = float((mu_branch - muL) / (muR - muL))
+                alphaF = max(0.0, min(1.0, alphaF))
+                mix = {aF_L: 1.0 - alphaF, aF_R: alphaF}
+                used = [
+                    (aF_L, muL, vL.origin.s_prime if vL.origin else None,
+                     (vL.origin.r1_total, vL.origin.r2_total) if vL.origin else (Fraction(0,1), Fraction(0,1))),
+                    (aF_R, muR, vR.origin.s_prime if vR.origin else None,
+                     (vR.origin.r1_total, vR.origin.r2_total) if vR.origin else (Fraction(0,1), Fraction(0,1)))
+                ]
+                return mix, used
 
-            # Recurse into continuations for each used branch with its child target μ
-            for aL_used, prob in leader_mix.items():
-                if prob <= 0:
+            # Apply follower mixing for each leader branch with positive probability
+            for (aL_branch, pL) in leader_mix.items():
+                if pL <= 0:
                     continue
-                if aL_used == aL0:
-                    (r1_tot, r2_tot) = immed0
-                    mu_parent = mu0
-                    s_prime = s0_prime
-                else:
-                    (r1_tot, r2_tot) = immed1
-                    mu_parent = mu1
-                    s_prime = s1_prime
-                # μ_child = (μ_parent - r2_total) / α
-                mu_child = (mu_parent - r2_tot) / alpha if alpha != 0 else mu_parent
-                dfs(s_prime, mu_child)
+                mu_branch = mu0 if aL_branch == aL0 else mu1
+                fe_branch = fe0 if aL_branch == aL0 else fe1
+                f_mix, used_edges = follower_mix_for_branch(aL_branch, mu_branch, fe_branch)
+
+                s_after_leader: StateKey = (self.mdp.apply_action(L, aL_branch), F)
+                follower_policy[s_after_leader] = f_mix
+
+                # Recurse into continuations for each used edge (compute μ⁺ via affine inverse)
+                for (aF_used, mu_parent_edge, s_prime, (r1_tot, r2_tot)) in used_edges:
+                    if s_prime is None:
+                        continue
+                    mu_child = (mu_parent_edge - r2_tot) / alpha if alpha != 0 else mu_parent_edge
+                    dfs(s_prime, mu_child)
 
         dfs(start_state)
         return leader_policy, follower_policy
@@ -508,91 +510,165 @@ class TwoMoveEPFLevelsFollowerFirst(TwoMoveEPFLevels):
       5) Follower node UCE across the truncated per-aF EPFs.
     """
 
-    def _backup_state_level(self, s: StateKey, alpha: Fraction, U_prev: Optional[Dict[StateKey, EPF]]) -> EPF:
+    # Provenance data structures to retain leader-node EPFs per follower action
+    @dataclass
+    class LeaderEdgeRecord:
+        aL: Action
+        s_prime: StateKey
+        r1_total: Fraction
+        r2_total: Fraction
+        curve_pre: EPF
+        curve_trunc: EPF
+
+    @dataclass
+    class LeaderNodeRecord:
+        aF: Optional[Action]
+        env_pre: EPF
+        env_trunc: EPF
+        min_domain: Optional[Fraction]
+        components: List['TwoMoveEPFLevelsFollowerFirst.LeaderEdgeRecord']
+
+    @dataclass
+    class FollowerFirstStateRecord:
+        tau: Optional[Fraction]
+        per_follower: List['TwoMoveEPFLevelsFollowerFirst.LeaderNodeRecord']
+        follower_env: EPF
+
+    def __init__(self, mdp: ForestCollectionMDP, gamma: float, gamma_max_den: int = 10**6):
+        super().__init__(mdp, gamma, gamma_max_den)
+        self.node_records_levels: List[Dict[StateKey, TwoMoveEPFLevelsFollowerFirst.FollowerFirstStateRecord]] = []
+
+    def _backup_state_level(self,
+                            s: StateKey,
+                            alpha: Fraction,
+                            U_prev: Optional[Dict[StateKey, EPF]],
+                            out_records: Optional[Dict[StateKey, 'TwoMoveEPFLevelsFollowerFirst.FollowerFirstStateRecord']] = None
+                            ) -> EPF:
         (L, F) = s
         aFs = self.mdp.get_valid_actions(F)
-        if not aFs:
-            # Follower cannot move; only leader acts
-            aLs = self.mdp.get_valid_actions(L)
-            if not aLs:
-                return EPF.singleton(0.0, 0.0)
-            leader_children: List[EPF] = []
-            for aL in aLs:
-                L2, r1_L2, r2_L2 = self._leader_step(L, aL)
-                s_prime = (L2, F)
-                cont = EPF.singleton(0.0, 0.0) if (alpha == 0 or U_prev is None) else U_prev[s_prime]
-                curve = EPF.transform_with(alpha, r1_L2, r2_L2, cont)
-                leader_children.append(curve)
-            merged = []
-            for c in leader_children:
-                merged.extend(c.points)
-            return EPF(merged).upper_concave_envelope()
-
-        # General case: follower first, then leader
-        per_follower_epfs: List[EPF] = []
+        per_follower_records: List[TwoMoveEPFLevelsFollowerFirst.LeaderNodeRecord] = []
         per_follower_min_domains: List[Fraction] = []
+        leader_envs_pre: List[EPF] = []
+
         for aF in aFs:
             F2, r2_F2, r1_F2 = self._follower_step(F, aF)
-            # For this follower action, consider all leader responses
             aLs = self.mdp.get_valid_actions(L)
-            if not aLs:
-                # No leader response; only follower move realized
-                s_prime = (L, F2)
-                cont = EPF.singleton(0.0, 0.0) if (alpha == 0 or U_prev is None) else U_prev[s_prime]
-                curve = EPF.transform_with(alpha, r1_F2, r2_F2, cont)
-                leader_env = curve.upper_concave_envelope()
-                per_follower_epfs.append(leader_env)
-                if leader_env.points:
-                    per_follower_min_domains.append(leader_env.domain_min())
-                continue
 
-            # Step 1 (for this aF): affine map each (aF,aL) child to leader node
+            # Affine-map each (aF, aL) continuation to leader node
             child_curves_for_aF: List[EPF] = []
+            child_records: List[TwoMoveEPFLevelsFollowerFirst.LeaderEdgeRecord] = []
             for aL in aLs:
                 L2, r1_L2, r2_L2 = self._leader_step(L, aL)
                 s_prime = (L2, F2)
                 cont = EPF.singleton(0.0, 0.0) if (alpha == 0 or U_prev is None) else U_prev[s_prime]
                 r1_total = r1_F2 + r1_L2
                 r2_total = r2_F2 + r2_L2
-                # Build full curve for step 2 (post-affine UCE will be applied after merging)
                 curve = EPF.transform_with(alpha, r1_total, r2_total, cont)
                 child_curves_for_aF.append(curve)
+                child_records.append(TwoMoveEPFLevelsFollowerFirst.LeaderEdgeRecord(
+                    aL=aL,
+                    s_prime=s_prime,
+                    r1_total=r1_total,
+                    r2_total=r2_total,
+                    curve_pre=curve.copy(),
+                    curve_trunc=curve.copy(),
+                ))
 
-            # Step 2: leader UCE across leader responses (post-affine)
+            # Leader UCE across leader responses (post-affine)
             merged = []
             for c in child_curves_for_aF:
                 merged.extend(c.points)
-            leader_env = EPF(merged).upper_concave_envelope()
-            per_follower_epfs.append(leader_env)
-            if leader_env.points:
-                per_follower_min_domains.append(leader_env.domain_min())
+            leader_env_pre = EPF(merged).upper_concave_envelope()
+            leader_envs_pre.append(leader_env_pre)
+            if leader_env_pre.points:
+                per_follower_min_domains.append(leader_env_pre.domain_min())
+            per_follower_records.append(TwoMoveEPFLevelsFollowerFirst.LeaderNodeRecord(
+                aF=aF,
+                env_pre=leader_env_pre.copy(),
+                env_trunc=leader_env_pre.copy(),
+                min_domain=leader_env_pre.domain_min() if leader_env_pre.points else None,
+                components=child_records,
+            ))
 
-        # Global IC threshold at follower node: τ = max over follower actions of leader-node min domains
+        # τ at follower node
         tau = max(per_follower_min_domains) if per_follower_min_domains else None
 
-        # Step 3: truncate each per-follower EPF at τ
+        # Truncate leader-node EPFs and component curves uniformly at τ
+        leader_envs_trunc: List[EPF] = []
         if tau is not None:
-            per_follower_epfs = [c.left_truncate(tau) for c in per_follower_epfs]
+            for i, node in enumerate(per_follower_records):
+                env_tr = node.env_pre.left_truncate(tau)
+                leader_envs_trunc.append(env_tr)
+                comps_tr: List[TwoMoveEPFLevelsFollowerFirst.LeaderEdgeRecord] = []
+                for comp in node.components:
+                    comps_tr.append(TwoMoveEPFLevelsFollowerFirst.LeaderEdgeRecord(
+                        aL=comp.aL,
+                        s_prime=comp.s_prime,
+                        r1_total=comp.r1_total,
+                        r2_total=comp.r2_total,
+                        curve_pre=comp.curve_pre.copy(),
+                        curve_trunc=comp.curve_pre.left_truncate(tau),
+                    ))
+                per_follower_records[i] = TwoMoveEPFLevelsFollowerFirst.LeaderNodeRecord(
+                    aF=node.aF,
+                    env_pre=node.env_pre,
+                    env_trunc=env_tr,
+                    min_domain=node.min_domain,
+                    components=comps_tr,
+                )
+        else:
+            leader_envs_trunc = [node.env_trunc.copy() for node in per_follower_records]
 
-        # Step 4: Follower node — take UCE across follower actions
+        # Follower node envelope across truncated per-follower envs
         merged = []
-        for c in per_follower_epfs:
+        for c in leader_envs_trunc:
             merged.extend(c.points)
-        return EPF(merged).upper_concave_envelope()
+        follower_env = EPF(merged).upper_concave_envelope()
 
-    # Policy extraction for follower-first (fallback, provenance-aware)
+        if out_records is not None:
+            out_records[s] = TwoMoveEPFLevelsFollowerFirst.FollowerFirstStateRecord(
+                tau=tau,
+                per_follower=per_follower_records,
+                follower_env=follower_env.copy(),
+            )
+        return follower_env
+
+    # Override level builders to retain provenance per level
+    def build_level1(self) -> Dict[StateKey, EPF]:
+        U1: Dict[StateKey, EPF] = {}
+        recs: Dict[StateKey, TwoMoveEPFLevelsFollowerFirst.FollowerFirstStateRecord] = {}
+        for s in self.states:
+            U1[s] = self._backup_state_level(s, alpha=Fraction(0, 1), U_prev=None, out_records=recs)
+        self.levels = [U1]
+        self.node_records_levels = [recs]
+        return U1
+
+    def build_next_level(self) -> Dict[StateKey, EPF]:
+        assert self.levels, "Call build_level1() first."
+        alpha: Fraction = self.gamma
+        U_prev = self.levels[-1]
+        U_k: Dict[StateKey, EPF] = {}
+        recs: Dict[StateKey, TwoMoveEPFLevelsFollowerFirst.FollowerFirstStateRecord] = {}
+        for s in self.states:
+            U_k[s] = self._backup_state_level(s, alpha=alpha, U_prev=U_prev, out_records=recs)
+        self.levels.append(U_k)
+        self.node_records_levels.append(recs)
+        return U_k
+
+    # Policy extraction for follower-first using stored leader-node EPFs (with fallback)
     def extract_policy(self,
                        start_state: Optional[StateKey] = None,
                        objective: str = "leader_max") -> Tuple[
-                           Dict[StateKey, Action],
+                           Dict[StateKey, Dict[Action, float]],
                            Dict[StateKey, Dict[Action, float]]
                        ]:
         assert self.levels, "Run solve() first."
         Ustar = self.levels[-1]
+        records = self.node_records_levels[-1] if self.node_records_levels else None
         if start_state is None:
             start_state = (tuple(self.mdp.leader_start), tuple(self.mdp.follower_start))
 
-        follower_policy: Dict[StateKey, Action] = {}
+        follower_policy: Dict[StateKey, Dict[Action, float]] = {}
         leader_after_follower: Dict[StateKey, Dict[Action, float]] = {}
 
         def select_target_mu(epf: EPF) -> Fraction:
@@ -607,12 +683,103 @@ class TwoMoveEPFLevelsFollowerFirst(TwoMoveEPFLevels):
         def dfs(s: StateKey, mu_goal: Optional[Fraction] = None):
             if s in processed:
                 return
-            epf = Ustar[s]
+            epf_state = records[s].follower_env if (records is not None and s in records) else Ustar[s]
             if mu_goal is None:
-                mu_goal = select_target_mu(epf)
+                mu_goal = select_target_mu(epf_state)
             processed[s] = mu_goal
 
             (L, F) = s
+
+            # Prefer using cached leader-node EPFs if available
+            if records is not None and s in records:
+                rec_state = records[s]
+                ptsFE = rec_state.follower_env.points
+                if not ptsFE:
+                    return
+                mu_goal = min(max(mu_goal, ptsFE[0].follower_payoff), ptsFE[-1].follower_payoff)
+
+                # Follower layer: segment on follower envelope at mu_goal
+                loF = 0
+                while loF + 1 < len(ptsFE) and ptsFE[loF + 1].follower_payoff <= mu_goal:
+                    loF += 1
+                hiF = min(loF + 1, len(ptsFE) - 1)
+                vF0, vF1 = ptsFE[loF], ptsFE[hiF]
+                muF0, muF1 = vF0.follower_payoff, vF1.follower_payoff
+                aF0 = vF0.origin.aF if vF0.origin and vF0.origin.aF is not None else Action.STAY
+                aF1 = vF1.origin.aF if vF1.origin and vF1.origin.aF is not None else aF0
+
+                follower_mix: Dict[Action, float] = {}
+                branches: List[Tuple[Action, Fraction]] = []
+                if muF1 == muF0 or aF0 == aF1:
+                    follower_mix[aF0] = 1.0
+                    branches.append((aF0, mu_goal))
+                else:
+                    thetaF = float((mu_goal - muF0) / (muF1 - muF0))
+                    thetaF = max(0.0, min(1.0, thetaF))
+                    follower_mix[aF0] = 1.0 - thetaF
+                    follower_mix[aF1] = thetaF
+                    branches.append((aF0, muF0))
+                    branches.append((aF1, muF1))
+                follower_policy[s] = follower_mix
+
+                # Helper to get node for a follower action
+                def node_for_aF(aF: Action):
+                    for node in rec_state.per_follower:
+                        if node.aF == aF:
+                            return node
+                    return None
+
+                # Leader layer within each follower branch and recursion
+                for aF_branch, mu_branch in branches:
+                    node_star = node_for_aF(aF_branch)
+                    if node_star is None:
+                        continue
+                    env_star = node_star.env_trunc
+                    ptsL = env_star.points
+                    if not ptsL:
+                        continue
+                    lo = 0
+                    while lo + 1 < len(ptsL) and ptsL[lo + 1].follower_payoff <= mu_branch:
+                        lo += 1
+                    hi = min(lo + 1, len(ptsL) - 1)
+                    v0, v1 = ptsL[lo], ptsL[hi]
+                    mu0, mu1 = v0.follower_payoff, v1.follower_payoff
+
+                    def argmax_leader_for(mu_x: Fraction):
+                        best = None
+                        best_val = None
+                        for comp in node_star.components:
+                            y = comp.curve_trunc.evaluate(mu_x)
+                            if best_val is None or y > best_val:
+                                best_val = y
+                                best = comp
+                        return best
+
+                    comp0 = argmax_leader_for(mu0)
+                    comp1 = argmax_leader_for(mu1)
+
+                    leader_mix: Dict[Action, float] = {}
+                    if mu1 == mu0 or (comp0 and comp1 and comp0.aL == comp1.aL):
+                        leader_mix[comp0.aL] = 1.0
+                    else:
+                        theta = float((mu_branch - mu0) / (mu1 - mu0))
+                        theta = max(0.0, min(1.0, theta))
+                        leader_mix[comp0.aL] = 1.0 - theta
+                        leader_mix[comp1.aL] = theta
+
+                    s_after_follower: StateKey = (L, self.mdp.apply_action(F, aF_branch))
+                    leader_after_follower[s_after_follower] = leader_mix
+
+                    for aL_used, prob in leader_mix.items():
+                        if prob <= 0:
+                            continue
+                        comp = comp0 if aL_used == comp0.aL else comp1
+                        mu_parent = mu0 if aL_used == comp0.aL else mu1
+                        mu_child = (mu_parent - comp.r2_total) / alpha if alpha != 0 else mu_parent
+                        dfs(comp.s_prime, mu_child)
+                return
+
+            # Fallback: reconstruct per-aF envelopes when provenance absent
             aFs = self.mdp.get_valid_actions(F)
             per_follower_envs: List[Tuple[Action, EPF, List[Tuple[Action, EPF, StateKey, Tuple[Fraction, Fraction]]]]] = []
             # records per aF: (aF, leader_env, [(aL, curve_mapped, s_prime, (r1_tot,r2_tot))...])
@@ -640,83 +807,105 @@ class TwoMoveEPFLevelsFollowerFirst(TwoMoveEPFLevels):
             # τ from leader-node min domains across aF
             min_domains: List[Fraction] = [env.domain_min() for (_aF, env, _recs) in per_follower_envs if env.points]
             tau = max(min_domains) if min_domains else None
-            # Truncate per-aF envs
-            if tau is not None:
-                per_follower_envs = [(aF, env.left_truncate(tau), recs) for (aF, env, recs) in per_follower_envs]
+            # Truncate per-aF envs and their child edges
+            per_follower_envs_trunc: List[Tuple[Action, EPF, List[Tuple[Action, EPF, EPF, StateKey, Tuple[Fraction, Fraction]]]]] = []
+            for (aF, env, recs) in per_follower_envs:
+                env_t = env.left_truncate(tau) if tau is not None else env
+                recs_t = []
+                for (aL, curve, s_prime, immed) in recs:
+                    recs_t.append((aL, curve, curve.left_truncate(tau) if tau is not None else curve, s_prime, immed))
+                per_follower_envs_trunc.append((aF, env_t, recs_t))
 
             # Follower-node envelope
             merged = []
-            for (_aF, env, _recs) in per_follower_envs:
+            for (_aF, env, _recs) in per_follower_envs_trunc:
                 merged.extend(env.points)
             follower_env_all = EPF(merged).upper_concave_envelope()
 
-            # Find segment around mu_goal
+            # Follower layer: segment and mixing across up to two follower actions
             pts = follower_env_all.points
             if not pts:
                 return
             mu_goal = min(max(mu_goal, pts[0].follower_payoff), pts[-1].follower_payoff)
-            # Choose follower deterministically at μ: aF* = argmax over per-aF leader-node envelopes
-            best_idx = None
-            best_val = None
-            for i, (aF, env, _recs) in enumerate(per_follower_envs):
-                y = env.evaluate(mu_goal)
-                if best_val is None or y > best_val:
-                    best_val = y
-                    best_idx = i
-            aF_star, env_star, recs_star = per_follower_envs[best_idx]
-            follower_policy[s] = aF_star
+            loF = 0
+            while loF + 1 < len(pts) and pts[loF + 1].follower_payoff <= mu_goal:
+                loF += 1
+            hiF = min(loF + 1, len(pts) - 1)
+            vF0, vF1 = pts[loF], pts[hiF]
+            muF0, muF1 = vF0.follower_payoff, vF1.follower_payoff
+            aF0 = vF0.origin.aF if vF0.origin and vF0.origin.aF is not None else Action.STAY
+            aF1 = vF1.origin.aF if vF1.origin and vF1.origin.aF is not None else aF0
 
-            # Within chosen aF*, leader mixes only across that branch
-            ptsL = env_star.points
-            lo = 0
-            while lo + 1 < len(ptsL) and ptsL[lo + 1].follower_payoff <= mu_goal:
-                lo += 1
-            hi = min(lo + 1, len(ptsL) - 1)
-            v0, v1 = ptsL[lo], ptsL[hi]
-            mu0, mu1 = v0.follower_payoff, v1.follower_payoff
-
-            def argmax_leader_for(mu_x: Fraction):
-                best = None
-                best_val = None
-                for (aL, curve, s_prime, immed) in recs_star:
-                    y = curve.evaluate(mu_x)
-                    if best_val is None or y > best_val:
-                        best_val = y
-                        best = (aL, s_prime, immed)
-                return best
-
-            aL0, s0_prime, imm0 = argmax_leader_for(mu0)
-            aL1, s1_prime, imm1 = argmax_leader_for(mu1)
-
-            leader_mix: Dict[Action, float] = {}
-            if mu1 == mu0:
-                leader_mix[aL0] = 1.0
+            follower_mix: Dict[Action, float] = {}
+            branches: List[Tuple[Action, Fraction]] = []
+            if muF1 == muF0 or aF0 == aF1:
+                follower_mix[aF0] = 1.0
+                branches.append((aF0, mu_goal))
             else:
-                theta = float((mu_goal - mu0) / (mu1 - mu0))
-                theta = max(0.0, min(1.0, theta))
-                if aL0 == aL1:
+                thetaF = float((mu_goal - muF0) / (muF1 - muF0))
+                thetaF = max(0.0, min(1.0, thetaF))
+                follower_mix[aF0] = 1.0 - thetaF
+                follower_mix[aF1] = thetaF
+                branches.append((aF0, muF0))
+                branches.append((aF1, muF1))
+            follower_policy[s] = follower_mix
+
+            # Map aF to its env+recs
+            aF_to_env: Dict[Action, Tuple[EPF, List[Tuple[Action, EPF, EPF, StateKey, Tuple[Fraction, Fraction]]]]] = {}
+            for (aF, env_t, recs_t) in per_follower_envs_trunc:
+                aF_to_env[aF] = (env_t, recs_t)
+
+            # For each branch, leader mixing on leader-node envelope and recurse
+            for (aF_branch, mu_branch) in branches:
+                env_star, recs_star = aF_to_env[aF_branch]
+                ptsL = env_star.points
+                if not ptsL:
+                    continue
+                lo = 0
+                while lo + 1 < len(ptsL) and ptsL[lo + 1].follower_payoff <= mu_branch:
+                    lo += 1
+                hi = min(lo + 1, len(ptsL) - 1)
+                v0, v1 = ptsL[lo], ptsL[hi]
+                mu0, mu1 = v0.follower_payoff, v1.follower_payoff
+
+                def argmax_leader_for(mu_x: Fraction):
+                    best = None
+                    best_val = None
+                    for (aL, curve_pre, curve_trunc, s_prime, immed) in recs_star:
+                        y = curve_trunc.evaluate(mu_x)
+                        if best_val is None or y > best_val:
+                            best_val = y
+                            best = (aL, s_prime, immed)
+                    return best
+
+                aL0, s0_prime, imm0 = argmax_leader_for(mu0)
+                aL1, s1_prime, imm1 = argmax_leader_for(mu1)
+
+                leader_mix: Dict[Action, float] = {}
+                if mu1 == mu0 or aL0 == aL1:
                     leader_mix[aL0] = 1.0
                 else:
+                    theta = float((mu_branch - mu0) / (mu1 - mu0))
+                    theta = max(0.0, min(1.0, theta))
                     leader_mix[aL0] = 1.0 - theta
                     leader_mix[aL1] = theta
 
-            s_after_follower: StateKey = (L, self.mdp.apply_action(F, aF_star))
-            leader_after_follower[s_after_follower] = leader_mix
+                s_after_follower: StateKey = (L, self.mdp.apply_action(F, aF_branch))
+                leader_after_follower[s_after_follower] = leader_mix
 
-            # Recurse into continuations with their child μ targets
-            for aL_used, prob in leader_mix.items():
-                if prob <= 0:
-                    continue
-                if aL_used == aL0:
-                    (r1_tot, r2_tot) = imm0
-                    mu_parent = mu0
-                    s_prime = s0_prime
-                else:
-                    (r1_tot, r2_tot) = imm1
-                    mu_parent = mu1
-                    s_prime = s1_prime
-                mu_child = (mu_parent - r2_tot) / alpha if alpha != 0 else mu_parent
-                dfs(s_prime, mu_child)
+                for aL_used, prob in leader_mix.items():
+                    if prob <= 0:
+                        continue
+                    if aL_used == aL0:
+                        (r1_tot, r2_tot) = imm0
+                        mu_parent = mu0
+                        s_prime = s0_prime
+                    else:
+                        (r1_tot, r2_tot) = imm1
+                        mu_parent = mu1
+                        s_prime = s1_prime
+                    mu_child = (mu_parent - r2_tot) / alpha if alpha != 0 else mu_parent
+                    dfs(s_prime, mu_child)
 
         dfs(start_state)
         return follower_policy, leader_after_follower

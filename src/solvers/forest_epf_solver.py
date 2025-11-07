@@ -256,7 +256,7 @@ class ForestEPFSolver:
         points = node.epf.points
         ax.plot([p.follower_payoff for p in points], [p.leader_payoff for p in points], 'b-o', label='EPF Segment')
 
-        ax.set_xlabel('Follower Payoff (μ₂)'); ax.set_ylabel('Leader Payoff (U₁)'); ax.set_title(title); ax.grid(True)
+        ax.set_xlabel('Follower Payoff (μ)'); ax.set_ylabel('Leader Payoff (u)'); ax.set_title(title); ax.grid(True)
 
         mu2_opt, u1_opt = node.epf.get_maximum_point()
         ax.plot(mu2_opt, u1_opt, 'ro', markersize=12, label=f'Optimal: ({u1_opt:.2f}, {mu2_opt:.2f})')

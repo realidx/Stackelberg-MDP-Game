@@ -262,8 +262,8 @@ def visualize_epf_convergence(
     plt.grid(True, alpha=0.3)
     plt.xlim(min(all_x), max(all_x))
     plt.ylim(min(all_y), max(all_y))
-    if highlight_iter is not None or (highlight_final and H[-1].get("points")):
-        plt.legend()
+    #if highlight_iter is not None or (highlight_final and H[-1].get("points")):
+    #    plt.legend()
     plt.tight_layout()
     plt.show()
 

@@ -250,9 +250,12 @@ class ForestStackelbergAdapter(GameAdapter):
 # EPF ops: affine (big-𝐀), UCE, truncation
 # -----------------------------
 
-def affine_map(epf: EPF, gamma: float, r1: float, r2: float) -> EPF:
-    xs = (1 - gamma) * r2 + gamma * epf.xs
-    ys = (1 - gamma) * r1 + gamma * epf.ys
+def affine_map(epf: EPF, gamma1: float, gamma2: float, r1: float, r2: float) -> EPF:
+    """Affine image of child EPF with potentially unequal discounts.
+    x = (1-γ2) r2 + γ2 x',   y = (1-γ1) r1 + γ1 y'
+    """
+    xs = (1 - gamma2) * r2 + gamma2 * epf.xs
+    ys = (1 - gamma1) * r1 + gamma1 * epf.ys
     return EPF(xs, ys)
 
 def uce(epfs: Sequence[EPF]) -> EPF:
@@ -266,9 +269,16 @@ def truncate_ic(epf: EPF, t: float) -> EPF:
 # -----------------------------
 
 class InfiniteSEFCESolver:
-    def __init__(self, game: GameAdapter):
+    def __init__(self, game: GameAdapter, gamma1: float = None, gamma2: float = None):
+        """SEFCE solver with optional unequal discounts.
+
+        If gamma1/gamma2 are provided, they override game.gamma() for leader/follower axes respectively.
+        Otherwise, both axes use game.gamma().
+        """
         self.g = game
-        self.gamma = game.gamma()
+        g = game.gamma()
+        self.gamma1 = float(gamma1) if gamma1 is not None else float(g)
+        self.gamma2 = float(gamma2) if gamma2 is not None else float(g)
         self.U: Dict[Any, EPF] = {}
 
     def init_outer_bound(self):
@@ -279,39 +289,40 @@ class InfiniteSEFCESolver:
             else:
                 vmin, vmax = self.g.V2_grim(s), self.g.V2_alt(s)
                 r1_min, r1_max = self.g.R1_bound(s)
-                Umax = r1_max / max(1e-9, (1 - self.gamma))
+                Umax = r1_max / max(1e-9, (1 - self.gamma1))
                 self.U[s] = EPF(np.array([vmin, vmax], float), np.array([Umax, Umax], float))
 
     def T(self, Uin: Dict[Any, EPF]) -> Dict[Any, EPF]:
         Uout: Dict[Any, EPF] = {}
+        g1, g2 = self.gamma1, self.gamma2
         for s in self.g.states():
             if self.g.is_terminal(s):
                 Uout[s] = Uin[s]
                 continue
             # Step 1: L(s,a1)
-            L = {}
+            L: Dict[Any, float] = {}
             for a1 in self.g.A1(s):
-                vals = []
+                vals: List[float] = []
                 for a2 in self.g.A2(s, a1):
                     sp = self.g.step(s, a1, a2)
                     mu_min = Uin[sp].domain()[0]
                     r1, r2 = self.g.reward(s, a1, a2)
-                    vals.append((1 - self.gamma) * r2 + self.gamma * mu_min)
+                    vals.append((1 - g2) * r2 + g2 * mu_min)
                 L[a1] = max(vals) if vals else -float('inf')
-            # Steps 2–4: edges → affine → UCE (per-edge, optional) → truncate at t=L(s,a1) → follower-envelope
-            Ua1_list = []
+            # Steps 2–4: edges → affine → UCE (per-edge) → truncate at t=L(s,a1) → follower envelope
+            Ua1_list: List[EPF] = []
             for a1 in self.g.A1(s):
-                parts = []
+                parts: List[EPF] = []
                 t = L[a1]
                 for a2 in self.g.A2(s, a1):
                     sp = self.g.step(s, a1, a2)
                     r1, r2 = self.g.reward(s, a1, a2)
-                    aff = affine_map(Uin[sp], self.gamma, r1, r2)
-                    aff_uc = uce([aff])  # post-affine concavification (harmless if already PL)
+                    aff = affine_map(Uin[sp], g1, g2, r1, r2)
+                    aff_uc = uce([aff])
                     tr = truncate_ic(aff_uc, t)
                     parts.append(tr)
                 if parts:
-                    Ua1_list.append(uce(parts))  # follower envelope
+                    Ua1_list.append(uce(parts))
             # Step 5: leader envelope
             Uout[s] = uce(Ua1_list) if Ua1_list else Uin[s]
         return Uout
@@ -345,13 +356,14 @@ class InfiniteSEFCESolver:
         # build follower-level envelopes per a1
         Ua1 = {}
         L = {}
+        g1, g2 = self.gamma1, self.gamma2
         for a1 in self.g.A1(s):
             vals = []
             for a2 in self.g.A2(s,a1):
                 sp = self.g.step(s,a1,a2)
                 mu_min = self.U[sp].domain()[0]
                 r1,r2 = self.g.reward(s,a1,a2)
-                vals.append((1 - self.gamma)*r2 + self.gamma*mu_min)
+                vals.append((1 - g2)*r2 + g2*mu_min)
             if not vals:
                 continue
             L[a1] = max(vals)
@@ -359,7 +371,7 @@ class InfiniteSEFCESolver:
             for a2 in self.g.A2(s,a1):
                 sp = self.g.step(s,a1,a2)
                 r1,r2 = self.g.reward(s,a1,a2)
-                tr = truncate_ic(affine_map(self.U[sp], self.gamma, r1, r2), L[a1])
+                tr = truncate_ic(affine_map(self.U[sp], g1, g2, r1, r2), L[a1])
                 parts.append(tr)
             Ua1[a1] = uce(parts)
         # choose up to two a1 to hit Us(mu2)
@@ -386,7 +398,7 @@ class InfiniteSEFCESolver:
             for a2 in self.g.A2(s,a1):
                 sp = self.g.step(s,a1,a2)
                 r1,r2 = self.g.reward(s,a1,a2)
-                tr = truncate_ic(affine_map(self.U[sp], self.gamma, r1, r2), L[a1])
+                tr = truncate_ic(affine_map(self.U[sp], g1, g2, r1, r2), L[a1])
                 pieces.append((a2,tr,sp,r1,r2))
             # pick up to two a2 whose truncated values match the follower envelope at µ2
             env = Ua1[a1]
@@ -410,6 +422,67 @@ class InfiniteSEFCESolver:
             # continuation mapping (big-𝐀 inverse)
             for a2,tr,sp,r1,r2 in pieces:
                 if (a1,a2) in pi2:
-                    mu_plus = (mu2 - (1 - self.gamma) * r2) / self.gamma
+                    mu_plus = (mu2 - (1 - g2) * r2) / g2
                     cont_mu[(a1,a2)] = mu_plus
         return pi1, pi2, cont_mu
+
+# ----------------------------------
+# Adapter for array-defined 2-state game
+# ----------------------------------
+
+class ArrayGameAdapter(GameAdapter):
+    """Generic leader-first adapter for tensor-defined Markov game.
+
+    Q[s,a1,a2,s'] is a (possibly deterministic) transition kernel.
+    r1[s,a1,a2], r2[s,a1,a2] are one-step rewards for leader/follower.
+    root_state is the start state id.
+    """
+    def __init__(self, Q: np.ndarray, r1: np.ndarray, r2: np.ndarray, root_state: int = 0, gamma_default: float = 0.95):
+        assert Q.ndim == 4, "Q must be (S,A1,A2,S)"
+        S, A1n, A2n, S2 = Q.shape
+        assert S == S2
+        assert r1.shape == (S, A1n, A2n)
+        assert r2.shape == (S, A1n, A2n)
+        self.Q = Q
+        self.r1 = r1
+        self.r2 = r2
+        self.S = S
+        self.A1n = A1n
+        self.A2n = A2n
+        self._root = int(root_state)
+        self._gamma = float(gamma_default)
+        # simple bounds
+        self._r1_min = float(np.min(r1))
+        self._r1_max = float(np.max(r1))
+        self._r2_min = float(np.min(r2))
+        self._r2_max = float(np.max(r2))
+
+    def gamma(self) -> float:
+        return self._gamma
+    def states(self) -> List[int]:
+        return list(range(self.S))
+    def root(self) -> int:
+        return self._root
+    def is_terminal(self, s: int) -> bool:
+        # Treat all states as non-terminal; absorbing handled by Q
+        return False
+    def A1(self, s: int) -> List[int]:
+        return list(range(self.A1n))
+    def A2(self, s: int, a1: int) -> List[int]:
+        return list(range(self.A2n))
+    def step(self, s: int, a1: int, a2: int) -> int:
+        probs = self.Q[s, a1, a2]
+        # assume deterministic transitions or pick argmax
+        return int(np.argmax(probs))
+    def payoff(self, s: int) -> Tuple[float, float]:
+        return (0.0, 0.0)
+    def reward(self, s: int, a1: int, a2: int) -> Tuple[float, float]:
+        return float(self.r1[s, a1, a2]), float(self.r2[s, a1, a2])
+    def V2_grim(self, s: int) -> float:
+        return float(self._r2_min) / max(1e-9, (1 - self._gamma))
+    def V2_alt(self, s: int) -> float:
+        return float(self._r2_max) / max(1e-9, (1 - self._gamma))
+    def R1_bound(self, s: int) -> Tuple[float, float]:
+        return (float(self._r1_min), float(self._r1_max))
+    def state_key(self, s: int) -> int:
+        return s
