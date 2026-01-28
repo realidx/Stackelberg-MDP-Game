@@ -89,7 +89,7 @@ class EPF:
                              r1f + a * p.leader_payoff,
                              origin) for p in child.points])
 
-    def left_truncate(self, threshold: float) -> "EPF":
+    def left_truncate(self, threshold) -> "EPF":  # Union[float, Fraction]
         if not self.points:
             return EPF()
         keep = [p for p in self.points if p.follower_payoff >= threshold]
@@ -228,15 +228,14 @@ class TwoMoveEPFLevels:
 
             tau = max(min_mus) if min_mus else None
 
-            # Step 3: Truncate each transformed child EPF at tau
-            if tau is not None:
-                transformed_children = [c.left_truncate(tau) for c in transformed_children]
-
-            # Step 4: Follower node — UCE across follower actions
+            # Step 3: Follower node — UCE across follower actions (no per-child truncation)
             merged = []
             for c in transformed_children:
                 merged.extend(c.points)
-            follower_epf = EPF(merged).upper_concave_envelope()
+            follower_env = EPF(merged).upper_concave_envelope()
+
+            # Step 4: Apply a single truncation to the follower envelope at tau
+            follower_epf = follower_env.left_truncate(tau) if tau is not None else follower_env
 
             # Collect this follower-level EPF as the child for leader action aL
             leader_children.append(follower_epf)
@@ -593,7 +592,7 @@ class TwoMoveEPFLevelsFollowerFirst(TwoMoveEPFLevels):
         # τ at follower node
         tau = max(per_follower_min_domains) if per_follower_min_domains else None
 
-        # Truncate leader-node EPFs and component curves uniformly at τ
+        # Optionally compute per-branch truncations for provenance, but compute follower envelope first
         leader_envs_trunc: List[EPF] = []
         if tau is not None:
             for i, node in enumerate(per_follower_records):
@@ -617,13 +616,14 @@ class TwoMoveEPFLevelsFollowerFirst(TwoMoveEPFLevels):
                     components=comps_tr,
                 )
         else:
-            leader_envs_trunc = [node.env_trunc.copy() for node in per_follower_records]
+            leader_envs_trunc = [node.env_pre.copy() for node in per_follower_records]
 
-        # Follower node envelope across truncated per-follower envs
-        merged = []
-        for c in leader_envs_trunc:
-            merged.extend(c.points)
-        follower_env = EPF(merged).upper_concave_envelope()
+        # Follower node envelope: take UCE across per-follower leader-node envelopes, then truncate once at τ
+        merged_pre = []
+        for node in per_follower_records:
+            merged_pre.extend(node.env_pre.points)
+        follower_env_pre = EPF(merged_pre).upper_concave_envelope()
+        follower_env = follower_env_pre.left_truncate(tau) if tau is not None else follower_env_pre
 
         if out_records is not None:
             out_records[s] = TwoMoveEPFLevelsFollowerFirst.FollowerFirstStateRecord(

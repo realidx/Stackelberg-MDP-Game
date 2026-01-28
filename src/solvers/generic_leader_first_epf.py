@@ -92,13 +92,21 @@ class GenericLeaderFirstEPF:
                 transformed.append(curve)
                 if curve.points:
                     min_domains.append(curve.domain_min())
+
+            # Compute threshold tau
             tau = max(min_domains) if min_domains else None
-            if tau is not None:
-                transformed = [c.left_truncate(tau) for c in transformed]
+
+            # CRITICAL FIX: Merge first, compute UCE, THEN truncate
+            # (not truncate before merge as before)
             merged = []
             for c in transformed:
                 merged.extend(c.points)
             follower_env = EPF(merged).upper_concave_envelope()
+
+            # Apply truncation to the follower envelope (after UCE)
+            # IMPORTANT: Keep tau as Fraction for numerical precision (don't convert to float)
+            follower_env = follower_env.left_truncate(tau) if tau is not None else follower_env
+
             leader_children.append(follower_env)
 
         merged = []

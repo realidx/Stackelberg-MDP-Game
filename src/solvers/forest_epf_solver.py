@@ -227,27 +227,30 @@ class ForestEPFSolver:
 
     @staticmethod
     def _compute_follower_epf(node: GameNode) -> EPF:
-        # *** BUG FIX 2: Non-destructive computation ***
-        if not node.children: return EPF()
+        # Follower node: take UCE across follower actions first, then apply truncation
+        if not node.children:
+            return EPF()
 
+        # Collect child EPFs for each follower action
         children_epfs = {action: child.epf for action, child in node.children.items() if child.epf}
-        if not children_epfs: return EPF()
+        if not children_epfs:
+            return EPF()
 
-        child_min_utils = {
-            action: min((p.follower_payoff for p in epf.points), default=float('-inf'))
-            for action, epf in children_epfs.items()
-        }
+        # Step 1: Upper concave envelope across follower actions (no truncation yet)
+        merged_points = []
+        for epf in children_epfs.values():
+            merged_points.extend(epf.points)
+        follower_env = EPF(merged_points).upper_concave_envelope()
 
-        all_enforceable_points = []
-        for action, child_epf in children_epfs.items():
-            other_actions = [a for a in children_epfs if a != action]
-            threat_payoff = max((child_min_utils.get(a, float('-inf')) for a in other_actions), default=float('-inf'))
+        # Step 2: Compute a single IC threshold = max over follower actions of their minimal follower payoff
+        min_utils = [
+            min((p.follower_payoff for p in epf.points), default=float('-inf'))
+            for epf in children_epfs.values()
+        ]
+        tau = max(min_utils) if min_utils else float('-inf')
 
-            # Create a new truncated EPF *without* modifying the child node
-            truncated_epf = child_epf.truncate(threat_payoff)
-            all_enforceable_points.extend(truncated_epf.points)
-
-        return EPF(all_enforceable_points).upper_concave_envelope()
+        # Step 3: Truncate the follower envelope at the IC threshold
+        return follower_env.truncate(tau)
 
     def visualize_epf(self, node: GameNode, title: str = "EPF", save_path: Optional[str] = None):
         if not node or not node.epf or not node.epf.points: return
